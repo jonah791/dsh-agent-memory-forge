@@ -751,10 +751,13 @@ export function apply(ctx: Context, config: Config): void {
       // 技能要点回流主记忆库（2026-09-06 第二批）：SKILL.md 已落盘，同时把技能索引进记忆——recall 技能名可命中。
       // memoryApi 可选（dsh-agent-memory 未挂载/失败静默跳过，SKILL.md 仍是权威存储）。
       try {
-        const api = (ctx as unknown as { memoryApi?: { remember(input: { text: string; kind?: string; tags?: string[]; key?: string }): Promise<unknown> } }).memoryApi
+        const api = (ctx as unknown as { memoryApi?: { remember(input: { text: string; kind?: string; tags?: string[]; key?: string; sessionId?: string }): Promise<unknown> } }).memoryApi
         if (api !== undefined) {
           const text = '## 技能：' + name + '\n\n' + description + '\n\n摘要：' + body.trim().slice(0, 400)
-          void api.remember({ text, kind: 'knowledge', tags: ['技能', name], key: 'skill-' + name }).catch(() => { /* 回流失败静默 */ })
+          // 带上会话 id（dsh-agent-memory v0.61）：记忆库据此盖证据坐标，否则这条技能索引
+          // 在阅读侧查不回原文。取不到就只传其余字段——记忆库宁缺不猜，不会编一个假坐标。
+          const fluxSessionId = exec.agent?.session?.id
+          void api.remember({ text, kind: 'knowledge', tags: ['技能', name], key: 'skill-' + name, ...(fluxSessionId !== undefined && fluxSessionId !== '' ? { sessionId: fluxSessionId } : {}) }).catch(() => { /* 回流失败静默 */ })
         }
       } catch { /* 回流失败不阻塞技能提交 */ }
       // 落盘后的只读闸门（2026-09-28）：真源已更新 ⇒ 镜像仓此刻**必然**落后，
