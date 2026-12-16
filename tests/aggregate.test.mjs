@@ -180,24 +180,32 @@ test('退化：maxChars=0 不抛（每行自成一格，末尾非空段保留）
   assert.deepEqual(segmentLines(['a', 'b'], 0), ['', 'a', 'b'])
 })
 
-// ---------- skill_extract 联动视图 ----------
+// ---------- memory_forge_extract 联动视图 ----------
 
-const userEvent = (turnNo, text) => ({ type: 'user/message', data: { turn: turnNo, message: { content: [{ type: 'text', text }] } } })
+// 真实 user/message：data 是 UserMessage 本身（顶层 content/source/role/id），没有 turn 或嵌套 message。
+// 轮次由同一日志流中带有限数值 turn 的事件提供；夹具不再附加宿主不存在的包装。
+const userEvent = (text) => ({
+  type: 'user/message',
+  data: { id: 'user-' + text, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] },
+})
 
 const SAMPLE_EVENTS = [
-  userEvent(5, '分析这个插件'),
+  { type: 'turn/start', data: { turn: 4 } },
+  userEvent('范围外'),
+  { type: 'turn/end', data: { turn: 4, reason: 'completed' } },
+  { type: 'turn/start', data: { turn: 5 } },
+  userEvent('分析这个插件'),
   { type: 'assistant/message', data: { turn: 5, message: { content: [{ type: 'text', text: '好的' }] } } },
   { type: 'tool/call', data: { turn: 5, name: 'read', arguments: '{"file_path":"a"}' } },
   { type: 'tool/result', data: { turn: 5, message: { content: [{ type: 'text', text: 'OK' }] } } },
   { type: 'tool/result', data: { turn: 5, error: 'boom', message: { content: [{ type: 'text', text: 'ERR' }] } } },
-  userEvent(4, '范围外'),
   undefined,
 ]
 
 test('主路径：联动视图——上下文特征在前、应对轨迹在后，仅统计范围内的 turn', () => {
   const view = buildExtractView({ events: SAMPLE_EVENTS, start: 5, end: 5, maxChars: 20000, linkContext: true })
   assert.equal(view.turnCount, 1)
-  assert.equal(view.eventCount, 5)
+  assert.equal(view.eventCount, 6) // turn/start + user + assistant + tool-call + 两条 tool-result
   assert.equal(view.contextChars, 6) // 「分析这个插件」
   assert.equal(view.segments.length, 1)
   const seg = view.segments[0]
@@ -245,7 +253,7 @@ test('脏数据：事件缺 data / tool-call 缺 name 均不抛，占位符与�
   assert.equal(noName.eventCount, 1)
 })
 
-test('脏数据：user/message 缺 message 不抛（上下文长度计 0，特征段仍以空前缀落段）', () => {
+test('脏数据：显式 turn 的 user/message 缺顶层 content 不抛（上下文长度计 0，特征段仍以空前缀落段）', () => {
   const view = buildExtractView({ events: [{ type: 'user/message', data: { turn: 3 } }], start: 3, end: 3, maxChars: 100, linkContext: true })
   assert.equal(view.contextChars, 0)
   assert.deepEqual(view.segments, ['[上下文特征] \n--- 应对轨迹 ---'])

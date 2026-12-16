@@ -1,6 +1,6 @@
 {
   "name": "dsh-agent-memory-forge",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "被动记忆熔炉：后台零模型成本采集轨迹并送达信号；把地图、状态与可复用经验炼成结构化记忆（经 remember 写入），默认不再生成技能；技能只保留给必须自动加载的可执行方法。",
   "type": "module",
   "main": "lib/index.js",

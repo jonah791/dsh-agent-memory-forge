@@ -12,7 +12,6 @@ import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { Message } from '@deepseek-ai/dsh-llm'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync } from 'node:fs'
@@ -40,8 +39,9 @@ import {
   isTurnNumber,
   maxTurn,
   selectCompactionCandidates,
+  userMessageText,
 } from './aggregate.js'
-import type { CompactionMark, ExtractEvent, TurnIndex } from './aggregate.js'
+import type { CompactionMark, ExtractEvent, ExtractEventData, TurnIndex } from './aggregate.js'
 import {
   buildCommitNote,
   buildCompactHintText,
@@ -50,7 +50,6 @@ import {
   countConcreteSnippets,
   countNumberedSteps,
   extractToolRefs,
-  summarizeBlocks,
 } from './text.js'
 import { readJsonFile, skillIndexPath, skillLedgerPath, ledgerDirKey, skillMarksPath, skillToolsPath, writeJsonFile } from './trace-store.js'
 import type { SkillLedgerFile } from './trace-store.js'
@@ -123,6 +122,9 @@ export function apply(ctx: Context, config: Config): void {
   console.log('[dsh-agent-memory-forge] apply', new Date().toISOString())
 
   const indexBySession = new Map<string, Map<number, TurnIndex>>()
+  // user/message 不带 turn；跟踪同一日志流最近观测到的有限数值轮次，供其归属。
+  // turn/end 之后到下一轮开始前的 user-role 消息先暂存，归给即将开始的下一轮。
+  const turnTrackingBySession = new Map<string, { turn: number | undefined; ended: boolean; pendingUsers: ExtractEventData[] }>()
   // 当前上下文压力：sessionId → 最近一次请求的完整输入 token（usage.inputTokens）。
   // 主人 2026-08-24 指出「把两个会话的上下文加在一起算」：旧实现把每次请求的完整
   // inputTokens 累加进 estTokens（一轮内多次请求把同一份上下文重复计入 → 虚高）。
@@ -145,14 +147,34 @@ export function apply(ctx: Context, config: Config): void {
   // 否则历史累计永久超阈值、提醒节流失效（压缩后永远不再提醒）
   const segmentBySession = new Map<string, number>()
 
+  function turnIndexFor(session: { id: string; header?: { cwd?: string } }, turn: number): TurnIndex {
+    let byTurn = indexBySession.get(session.id)
+    if (byTurn === undefined) {
+      // 重启恢复：采集起点也先读磁盘（否则新 map 只含新 turn，turnsOf 的懒加载
+      // 因 get 非 undefined 而不触发——重启后历史索引丢失，2026-08-21 修复）
+      byTurn = loadIndexFromDisk(session) ?? new Map()
+      indexBySession.set(session.id, byTurn)
+    }
+    let idx = byTurn.get(turn)
+    if (idx === undefined) {
+      idx = createTurnIndex(turn, new Date().toISOString())
+      byTurn.set(turn, idx)
+    }
+    return idx
+  }
+
+  function recordUserMessage(session: { id: string; header?: { cwd?: string } }, turn: number, data: ExtractEventData): void {
+    const idx = turnIndexFor(session, turn)
+    idx.eventCount += 1
+    idx.contextChars += userMessageText(data).length
+  }
+
   // 会话事件采集（零 LLM 成本：纯计数 + 估算）
   ctx.on('session/event', (session, event) => {
     const ev = event as unknown as {
       type: string
-      data: {
-        turn?: number
+      data: ExtractEventData & {
         usage?: { inputTokens?: number; outputTokens?: number }
-        error?: unknown
       }
     }
     // 2026-09-30 修：原守卫只挡 `undefined`，**不挡 `null`** —— 而某些事件的 `data.turn` 就是 `null`
@@ -164,28 +186,49 @@ export function apply(ctx: Context, config: Config): void {
     // 判据：turn 必须是**有限 number** 才采集（`null`/`undefined`/字符串/`NaN` 一律丢弃）。
     // 收敛到单一真源 `isTurnNumber`（t-d87c2d54）——同一判据曾散落三处，
     // 2026-09-30 修 null 漏洞时改了这里与载入过滤，**范围过滤那处漏网**。
-    const turn = ev.data.turn
+    const explicitTurn = ev.data.turn
+    const tracked = turnTrackingBySession.get(session.id)
+    let turn: number | undefined
+    if (isTurnNumber(explicitTurn)) {
+      const nextTurn = tracked === undefined || tracked.turn === undefined
+        || explicitTurn !== tracked.turn || ev.type === 'turn/start'
+      let pendingUsers = tracked?.pendingUsers ?? []
+      if (nextTurn && pendingUsers.length > 0) {
+        for (const pending of pendingUsers) recordUserMessage(session, explicitTurn, pending)
+        pendingUsers = []
+      }
+      let ended = tracked?.ended ?? false
+      if (nextTurn) ended = false
+      if (ev.type === 'turn/end') ended = true
+      else if (ev.type === 'turn/start') ended = false
+      turnTrackingBySession.set(session.id, { turn: explicitTurn, ended, pendingUsers })
+      turn = explicitTurn
+    } else if (ev.type === 'user/message') {
+      if (tracked === undefined || tracked.turn === undefined) {
+        // 新进程可能在轮间压缩后才收到首条事件：尚无 tracked 时先缓存用户消息，
+        // 等首个数值轮次到达再归属；伪造轮次或直接丢弃都会与全量提取分叉。
+        const pendingUsers = tracked?.pendingUsers ?? []
+        pendingUsers.push(ev.data)
+        turnTrackingBySession.set(session.id, { turn: undefined, ended: true, pendingUsers })
+        return
+      }
+      if (tracked.ended) {
+        tracked.pendingUsers.push(ev.data)
+        return
+      }
+      turn = tracked.turn
+    } else {
+      return
+    }
     if (!isTurnNumber(turn)) return
-    let byTurn = indexBySession.get(session.id)
-    if (byTurn === undefined) {
-      // 重启恢复：采集起点也先读磁盘（否则新 map 只含新 turn，turnsOf 的懒加载
-      // 因 get 非 undefined 而不触发——重启后历史索引丢失，2026-08-21 修复）
-      byTurn = loadIndexFromDisk(session as { id: string; header?: { cwd?: string } }) ?? new Map()
-      indexBySession.set(session.id, byTurn)
-    }
-    let idx = byTurn.get(turn)
-    if (idx === undefined) {
-      idx = createTurnIndex(turn, new Date().toISOString())
-      byTurn.set(turn, idx)
-    }
+    const idx = turnIndexFor(session, turn)
+    const byTurn = indexBySession.get(session.id) ?? new Map<number, TurnIndex>()
     idx.eventCount += 1
     if (ev.type === 'step/end') {
       // 步计数（2026-09-01 主人定调 200 步触发）：step/end 是 harness 官方关闭步事件（session-stats 同口径）
       idx.steps = (idx.steps ?? 0) + 1
     } else if (ev.type === 'user/message') {
-      const msg = (ev.data as { message?: Message }).message
-      const text = msg !== undefined ? summarizeBlocks(msg) : ''
-      idx.contextChars += text.length
+      idx.contextChars += userMessageText(ev.data).length
     } else if (ev.type === 'turn/end') {
       const nowIso = new Date().toISOString()
       idx.endAt = nowIso

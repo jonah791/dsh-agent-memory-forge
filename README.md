@@ -35,3 +35,8 @@ node --test tests/*.test.mjs
 ```
 
 测试覆盖：只注册五个新工具；`memory_forge_commit` 委托主记忆并透传结构化字段，不写技能文件；主记忆抛错或无有效回执时报告未写入且不销账；仅在写入成功后销账。旧 `dsh-agent-skill-forge` 目录保持原样作回滚件；本包不加载或调用其写入路径。
+
+### 事件采集口径（v0.4.1）
+
+- 宿主 `user/message` 的 `data` 是消息本身（顶层 `content`），不带 `turn`。采集与提取按日志流归属：轮内消息归当前轮；`turn/end` 之后、下一轮真正开始之前写入的 user-role 消息（如压缩检查点）先暂存，随后归给下一轮，既不倒记也不污染上一轮提取。插件重载后尚未见过轮次事件时也先暂存，等首个数值轮次到达再归属；没有可归属轮次时不伪造。`contextChars` 统计该轮全部 user-role 表面消息的文本字符，包括运行时注入的上下文，不只人类直接输入。
+- `tests/real-event-contract.test.mjs` 按真实事件形状锁住单轮、多轮、尚无上下文的首条消息、轮间检查点、尾随暂存、跨实例重载六种情形；`memory_forge_extract` 与 `session/event` 采集使用同一归属规则。

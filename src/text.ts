@@ -15,7 +15,7 @@ import type { SkillKind } from './policy.js'
  * `tool-result` 从 ContentBlock 联合移除 ⇒ 旧分支既无类型重叠（TS2367）也永不命中。
  * 工具输出的内容块现在直接参与循环，信息不丢（粒度反而更细）。
  */
-export function summarizeBlocks(message: Message): string {
+export function summarizeBlocks(message: Pick<Message, 'content'>): string {
   const parts: string[] = []
   for (const block of message.content) {
     if (block.type === 'text') parts.push(block.text)

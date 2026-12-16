@@ -21,7 +21,7 @@ export interface TurnIndex {
   steps?: number
   errors: number
   estTokens: number
-  /** 上下文规模：该轮用户输入（user/message text）累计字符数——上下文密集型候选阈值。 */
+  /** 上下文规模：该轮 user-role 表面消息累计字符数（含运行时注入，均记在 user/message）。 */
   contextChars: number
   /** 废渣标记：该轮轨迹已被炼化（技能蒸馏完成）——信号/候选/通知全部排除（主人 2026-08-17 定调）。 */
   wasted?: boolean
@@ -144,6 +144,8 @@ export function buildSignalsView(entries: Iterable<readonly [number, TurnIndex]>
 export interface ExtractEventData {
   turn?: number
   message?: Message
+  /** 真实 user/message 的顶层内容（该事件 data 就是 UserMessage，不嵌套 message）。 */
+  content?: Message['content']
   name?: string
   arguments?: string
   error?: unknown
@@ -152,6 +154,16 @@ export interface ExtractEventData {
 export interface ExtractEvent {
   type?: string
   data?: ExtractEventData
+}
+
+/**
+ * 从真实 `user/message` 的事件 data 取文本：宿主把 UserMessage 直接放在 data，
+ * 内容是顶层 `content`（不是 `data.message.content`）。无顶层内容时如实返回空串。
+ * @param data - `user/message` 的事件 data（UserMessage 的可选结构子集）
+ * @returns 文本块拼接；非文本块沿用 summarizeBlocks 的记号化口径
+ */
+export function userMessageText(data: Pick<ExtractEventData, 'content'> | undefined): string {
+  return data?.content !== undefined ? summarizeBlocks({ content: data.content }) : ''
 }
 
 /**
@@ -190,9 +202,36 @@ export function buildExtractView(input: {
   const ctxLines: string[] = []
   const lines: string[] = []
   let eventCount = 0
-  for (const event of events) {
+  // 第一遍只做归属：user/message 自带顶层 content，却没有 turn。轮内消息归当前轮；
+  // 写在 turn/end 之后、下一轮开始之前的 user-role 消息（如压缩检查点）先暂存，
+  // 等下一轮真正开始再归给它，不能倒记到已结束的上一轮，也不能丢。
+  const resolvedTurns: (number | undefined)[] = new Array(events.length)
+  let activeTurn: number | undefined
+  let awaitingNextTurn = false
+  let pendingUsers: number[] = []
+  for (let i = 0; i < events.length; i += 1) {
+    const event = events[i]
     if (event === undefined) continue
-    const turn = event.data?.turn
+    const explicitTurn = event.data?.turn
+    if (isTurnNumber(explicitTurn)) {
+      const nextTurn = activeTurn === undefined || explicitTurn !== activeTurn || event.type === 'turn/start'
+      if (pendingUsers.length > 0 && nextTurn) {
+        for (const pending of pendingUsers) resolvedTurns[pending] = explicitTurn
+        pendingUsers = []
+      }
+      activeTurn = explicitTurn
+      if (event.type === 'turn/end') awaitingNextTurn = true
+      else if (event.type === 'turn/start' || nextTurn) awaitingNextTurn = false
+      resolvedTurns[i] = explicitTurn
+    } else if (event.type === 'user/message') {
+      if (awaitingNextTurn || activeTurn === undefined) pendingUsers.push(i)
+      else resolvedTurns[i] = activeTurn
+    }
+  }
+  for (let i = 0; i < events.length; i += 1) {
+    const event = events[i]
+    if (event === undefined) continue
+    const turn = resolvedTurns[i]
     // 判据走单一真源（t-d87c2d54）：`turn === undefined` 挡不住 `null` ——
     // 后者只在 `null < start` 侥幸把 null 转成 0 时才被挡下，`start = 0` 时会漏过并虚增 eventCount
     if (!isTurnNumber(turn) || turn < start || turn > end) continue
@@ -201,7 +240,7 @@ export function buildExtractView(input: {
     const d = event.data
     if (d === undefined) continue
     if (t === 'user/message') {
-      const text = d.message !== undefined ? summarizeBlocks(d.message) : ''
+      const text = d.content !== undefined ? summarizeBlocks({ content: d.content }) : ''
       contextChars += text.length
       if (linkContext) ctxLines.push('[上下文特征] ' + truncate(text, 400))
     } else if (t === 'assistant/message') {
