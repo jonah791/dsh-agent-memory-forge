@@ -100,24 +100,24 @@ test('脏数据不抛：冒号后非标识符/中文占位不匹配', () => {
 
 // ---------- 提示文案（字面常数 = 行为判据） ----------
 
-test('主路径：炼化通知文案逐字一致（含真实阈值 200 步）', () => {
+test('主路径：记忆熔炉通知把沉淀指向记忆而非技能', () => {
   const text = buildNotifyText({ turnCount: 12, totalSteps: 200, totalTools: 260, errorTurns: 2 })
   assert.equal(
     text,
-    '[skill-forge] 已采集 12 轮 / 200 步轨迹 / 累计 260 次工具调用（含 2 轮报错）——有高价值轮可炼化（蒸馏技能）。是否炼化、炼化哪些由爱丽丝决定：skill_signals 查看候选，skill_extract 提取，skill_commit 写入。',
+    '[memory-forge] 已采集 12 轮 / 200 步轨迹 / 累计 260 次工具调用（含 2 轮报错）——有高价值轮可沉淀（地图、状态、可复用经验）。是否沉淀、沉淀哪些由爱丽丝决定：memory_forge_signals 查看候选，memory_forge_extract 提取，memory_forge_commit 写入记忆；只有可执行方法才考虑技能。',
   )
 })
 
 test('退化：炼化通知文案零数据也成立（不抛）', () => {
   const text = buildNotifyText({ turnCount: 0, totalSteps: 0, totalTools: 0, errorTurns: 0 })
-  assert.ok(text.startsWith('[skill-forge] 已采集 0 轮 / 0 步轨迹 / 累计 0 次工具调用（含 0 轮报错）'))
+  assert.ok(text.startsWith('[memory-forge] 已采集 0 轮 / 0 步轨迹 / 累计 0 次工具调用（含 0 轮报错）'))
 })
 
-test('主路径：压缩前提醒文案逐字一致（含真实阈值 300k）', () => {
+test('主路径：压缩前提醒先沉淀地图、状态与教训', () => {
   const text = buildCompactHintText({ total: 300000, candidates: 4 })
   assert.equal(
     text,
-    '[skill-forge] 上下文压力高（估算 ~300k tokens）——压缩前建议先炼化：压缩前上下文最全，单次压缩收益最大化。skill_marks 查候选（当前 4 个），skill_extract 提取联动视图，skill_commit 写入 SKILL.md；炼化完再压缩。',
+    '[memory-forge] 上下文压力高（估算 ~300k tokens）——压缩前先把还值得留的地图、状态与教训沉淀成记忆：压缩前上下文最全。memory_forge_marks 查候选（当前 4 个），memory_forge_extract 提取，memory_forge_commit 写入记忆；先沉淀再压缩。',
   )
 })
 

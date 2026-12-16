@@ -23,8 +23,8 @@ function tmpRoot(t) {
 // ---------- 路径 ----------
 
 test('主路径：索引/标记文件按 sessionId 隔离（跨会话不互相覆盖）', () => {
-  assert.equal(skillIndexPath('E:\\alice', 'session-abc'), join('E:\\alice', '.dsh', 'skill-forge-index-session-abc.json'))
-  assert.equal(skillMarksPath('E:\\alice', 'session-abc'), join('E:\\alice', '.dsh', 'skill-forge-marks-session-abc.json'))
+  assert.equal(skillIndexPath('E:\\alice', 'session-abc'), join('E:\\alice', '.dsh', 'memory-forge-index-session-abc.json'))
+  assert.equal(skillMarksPath('E:\\alice', 'session-abc'), join('E:\\alice', '.dsh', 'memory-forge-marks-session-abc.json'))
   assert.notEqual(skillIndexPath('.', 's1'), skillIndexPath('.', 's2'))
 })
 

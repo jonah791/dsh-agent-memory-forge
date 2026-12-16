@@ -1,26 +1,11 @@
 /**
- * dsh-agent-skill-forge：被动技能熔炉（Trace2Skill 思想落地）
+ * dsh-agent-memory-forge：被动记忆熔炉。
  *
- * 思想来源：Trace2Skill（Distill Trajectory-Local Lessons into Transferable Agent Skills）
- * —— 将大量成功/失败轨迹蒸馏为结构化、可直接加载的技能目录
- *
- * 设计定调（2026-08-16 主人；08-17 上下文蒸馏联动）：
- * - **被动插件**：后台只做 采集 + 信号 + 兜底——所有决策（蒸馏什么/何时蒸馏/怎么合并/技能写哪/剪不剪）归爱丽丝
- * - **上下文蒸馏联动（Ctx2Skill 被动化，主人 08-17 定调）**：技能 = 「上下文特征 → 应对策略」条件化规则——
- *   上下文与轨迹天然联动（上下文特征由 agent 自己持有，无需候选信号检测——主人 08-17 修正）；
- *   skill_extract 输出联动视图（上下文输入在前 ↔ 应对轨迹在后），蒸馏成条件化 SKILL.md；
- *   主动进化（对抗压力/版本选优）由 evolve 插件承担，不重复建主动引擎
- * - **零子代理**：不派子智能体加速（钱包有限）——分析/提炼/合并在主会话内由爱丽丝完成（零额外 LLM 成本）
- * - **轨迹天然可得**：DSH 会话事件溯源（session.events 完整事件流）——插件只建索引不复制事件（零冗余，replay-safe）
- * - **技能形态**：SKILL.md（~/.agents/skills/<name>/SKILL.md，YAML frontmatter + 正文）——DSH 技能目录原生可加载
- * - **成败判断归爱丽丝**：插件不判成败，只报轨迹结构与信号
- *
- * 结构（2026-09-14 可维护性补课，AGENTS.md §5.22）——本文件只做 cordis 接线：
- * - `src/policy.ts`   纯决策：通知阈值/冷却节流/状态迁移/输入校验（零 IO、零时钟）
- * - `src/aggregate.ts` 纯聚合：轮次索引/候选排序/视图构建/分段（零 IO、零时钟）
- * - `src/text.ts`     纯文本：消息摘要/工具引用解析/提示文案
- * - `src/trace-store.ts` 落盘薄壳：读吞错返回 undefined，写吞错返回 bool（绝不反噬主流程）
- * 回归测试：`node --test tests/*.test.mjs`（先 `npm run build` 产出 lib/）
+ * 主人 2026-12-16 定调：从记忆入手，削减技能数量；很多时候需要的只是「地图」和「状态」。
+ * - 后台零模型成本采集轨迹、送达候选信号；是否沉淀、写什么仍由爱丽丝判断。
+ * - 唯一写入口 memory_forge_commit 经主记忆的 remember 工具落库，获得别名、情境、时效、来源与证据坐标。
+ * - 默认不再生成 SKILL.md。技能只留给可执行、需要每轮被目录发现的稳定方法。
+ * - 旧 dsh-agent-skill-forge 原样保留为回滚件，不由此包加载或调用。
  */
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
@@ -73,12 +58,12 @@ import { buildDriftNote, probeMirrorDrift, warmUpMirrorDrift } from './mirror-dr
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
-    'dsh-agent-skill-forge': { kind: 'dsh-agent-skill-forge' }
+    'dsh-agent-memory-forge': { kind: 'dsh-agent-memory-forge' }
   }
 }
 
-export const name = 'agent-skill-forge'
-export const inject = ['tools', 'agents', 'memoryApi'] as const
+export const name = 'agent-memory-forge'
+export const inject = ['tools', 'agents'] as const
 
 export interface Config {
   persistIndex: boolean
@@ -100,14 +85,6 @@ export interface Config {
    * 注意区分：**压缩提醒（本项）≠ 上下文提醒**（`dsh-agent-context` 的越阈值提示），后者保留。
    */
   compactHintEnabled: boolean
-  /**
-   * 镜像仓漂移闸门：`skill_commit` 写完 SKILL.md 后跑一次**只读**检查
-   * （`sync-skills.ps1 -Check`），把漂移读数带进返回 note。
-   *
-   * 空字符串 = 关闭（**缺省关闭**：闸门脚本路径是本机事实，不由插件猜——显式优于隐式）。
-   * 语义：**只报数，不同步**。同步 = 写镜像仓，属爱丽丝的决策（AGENTS.md §2.1）。
-   */
-  mirrorCheckScript: string
 }
 
 export const Config = z.object({
@@ -118,7 +95,6 @@ export const Config = z.object({
   notifyEnabled: z.boolean().default(true),
   notifyAfterSteps: z.number().step(1).min(1).default(200),
   notifyAfterTools: z.number().step(1).min(1).default(200),
-  mirrorCheckScript: z.string().default(''),
 })
 
 /**
@@ -144,12 +120,7 @@ interface ToolCandidate {
 }
 
 export function apply(ctx: Context, config: Config): void {
-  console.log('[dsh-agent-skill-forge] apply', new Date().toISOString(), '(HMR probe)')
-
-  // 预热镜像漂移闸门（2026-09-28）：把 PowerShell 冷启动（实测 ~16.7s）从 skill_commit
-  // 路径上移走——线上第一次真实调用正是被它顶掉 15s 超时、报成「闸门不可用」。
-  // 异步、静默、不阻塞 apply。
-  warmUpMirrorDrift(config.mirrorCheckScript)
+  console.log('[dsh-agent-memory-forge] apply', new Date().toISOString())
 
   const indexBySession = new Map<string, Map<number, TurnIndex>>()
   // 当前上下文压力：sessionId → 最近一次请求的完整输入 token（usage.inputTokens）。
@@ -249,7 +220,7 @@ export function apply(ctx: Context, config: Config): void {
         const mark: CompactionMark = { at: new Date().toISOString(), compactionId: String((ev.data as { compactionId?: string }).compactionId ?? ''), candidates }
         marksBySession.set(session.id, mark)
         persistMarks(session, mark)
-        console.log('[dsh-agent-skill-forge] 压缩标记', candidates.length + ' 候选 turn', session.id, new Date().toISOString())
+        console.log('[dsh-agent-memory-forge] 压缩标记', candidates.length + ' 候选 turn', session.id, new Date().toISOString())
       }
       // 压缩段重置（2026-08-23 修复）：压缩后上下文重置，本段起点 = 当前最大 turn，
       // hintState 清零让本段从 0 重新累计——不再被压缩前历史累计永久顶满（否则提醒永不再触发）
@@ -352,13 +323,13 @@ export function apply(ctx: Context, config: Config): void {
     const agent = ctx.agents?.get(session.id as never)
     if (agent === undefined) {
       // 诊断：agent 未找到（不推进状态，下次 turn/end 重试）
-      console.log('[dsh-agent-skill-forge] 压缩前提醒跳过：agent 未找到', session.id, 'segmentTotal', total, new Date().toISOString())
+      console.log('[dsh-agent-memory-forge] 压缩前提醒跳过：agent 未找到', session.id, 'segmentTotal', total, new Date().toISOString())
       return
     }
     // 计算当前候选数（供提示）
     const candidates = countCandidateTurns(byTurn.values(), config.ctxSignalChars)
     const text = buildCompactHintText({ total, candidates })
-    const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'dsh-agent-skill-forge' } })
+    const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'dsh-agent-memory-forge' } })
     // reenter 修复：延迟到当前 session.append 事务完成后投递
     setImmediate(() => {
       try {
@@ -366,7 +337,7 @@ export function apply(ctx: Context, config: Config): void {
         agent.send(message, 'next-step', true)
       } catch (err) {
         // 发送失败：不推进状态（下次 turn/end 重试），留日志定位
-        console.log('[dsh-agent-skill-forge] 压缩前提醒发送失败', session.id, String(err), new Date().toISOString())
+        console.log('[dsh-agent-memory-forge] 压缩前提醒发送失败', session.id, String(err), new Date().toISOString())
         return
       }
       hintState.set(session.id, decision.hintValue)
@@ -394,7 +365,7 @@ export function apply(ctx: Context, config: Config): void {
     const agent = ctx.agents?.get(session.id as never) // SessionId branded type 断言
     if (agent === undefined) {
       // 诊断：agent 未找到（不推进状态，下次 turn/end 重试）
-      console.log('[dsh-agent-skill-forge] 炼化通知跳过：agent 未找到', session.id, 'steps', decision.totalSteps, 'tools', decision.totalTools, new Date().toISOString())
+      console.log('[dsh-agent-memory-forge] 炼化通知跳过：agent 未找到', session.id, 'steps', decision.totalSteps, 'tools', decision.totalTools, new Date().toISOString())
       return
     }
     const text = buildNotifyText({
@@ -403,7 +374,7 @@ export function apply(ctx: Context, config: Config): void {
       totalTools: decision.totalTools,
       errorTurns: decision.errorTurns,
     })
-    const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'dsh-agent-skill-forge' } })
+    const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'dsh-agent-memory-forge' } })
     // reenter 修复（同 maybeCompactHint）：turn/end 回调内同步 agent.send 会触发 session.append reenter，
     // 延迟到当前 append 事务完成后投递；send 成功才推进状态
     setImmediate(() => {
@@ -412,7 +383,7 @@ export function apply(ctx: Context, config: Config): void {
         agent.send(message, 'next-step', true) // wakeup=true：到达即送达（不打断当前思维；忙则排队）
       } catch (err) {
         // 发送失败：不推进状态（下次 turn/end 重试），留日志定位
-        console.log('[dsh-agent-skill-forge] 炼化通知发送失败', session.id, String(err), new Date().toISOString())
+        console.log('[dsh-agent-memory-forge] 炼化通知发送失败', session.id, String(err), new Date().toISOString())
         return
       }
       notifyState.set(session.id, advanceNotifyState(state, decision.totalSteps, decision.totalTools, config, true))
@@ -465,11 +436,11 @@ export function apply(ctx: Context, config: Config): void {
     return marked
   }
 
-  // ---------- 工具 1：skill_signals ----------
+  // ---------- 轨迹信号：memory_forge_signals ----------
   const signalsTool: ToolDefinition = defineTool({
-    name: 'skill_signals',
+    name: 'memory_forge_signals',
     deferLoading: true,
-    description: '技能熔炉信号（只读）：本会话轨迹轮次索引——每轮的事件数/工具调用数/报错数/估算 token。选候选轮次后用 skill_extract 提取轨迹分析。决策（蒸馏什么/何时蒸馏）归爱丽丝。',
+    description: '记忆熔炉信号（只读）：本会话轨迹轮次索引——每轮的事件数/工具调用数/报错数/估算 token。先看哪些轮值得沉淀，再用 memory_forge_extract 提取。优先把地图、状态、可复用经验写成记忆；只有稳定可执行的方法才另立技能。决策归爱丽丝。',
     parameters: {
       limit: { type: 'number', description: '返回最近 N 轮（缺省 20）' },
     },
@@ -491,7 +462,7 @@ export function apply(ctx: Context, config: Config): void {
                 toolCalls: { type: 'number', required: true },
                 errors: { type: 'number', required: true },
                 estTokens: { type: 'number', required: true },
-                wasted: { type: 'boolean', description: '已炼化废渣（不再提示）' },
+                wasted: { type: 'boolean', description: '已沉淀或判定无需沉淀（不再提示）' },
               },
             },
             required: true,
@@ -511,35 +482,29 @@ export function apply(ctx: Context, config: Config): void {
       },
       render: (args, value) => {
         const list = value.turns.map((t: any) => `• turn ${t.turn} · ev ${t.eventCount} · tool ${t.toolCalls} · err ${t.errors} · ${Math.round((t.estTokens ?? 0) / 1000)}k${t.wasted ? ' [废]' : ''}`).join('\n')
-        return [{ type: 'text', text: `轨迹信号 ${value.turns.length} 轮（共 ${value.stats.totalTurns}）——蒸馏决策归爱丽丝\n${list}` }]
+        return [{ type: 'text', text: `记忆熔炉 · 轨迹信号 ${value.turns.length} 轮（共 ${value.stats.totalTurns}）——沉淀决策归爱丽丝\n${list}` }]
       },
     },
     async execute(args, exec) {
       const { byTurn } = turnsOf(exec)
       const limit = (args.limit as number | undefined) ?? 20
       const view = buildSignalsView(byTurn.entries(), limit)
-      // 技能仓脏读数（lh-3482d40b ③，2026-11-12）：外部工具改写技能目录不走 skill_commit，
-      // 于是脏会累积到「某次有人想起来」为止（与 44 仓静默积压 143 提交同形）。
-      // 挂在这里是因为 skill_signals 是每次炼化提示都会经过的那个入口 —— 不靠记性。
-      const userSkillsRoot = join(process.env.DSH_AGENTS_HOME ?? join(homedir(), '.agents'), 'skills')
-      const dirty = dirtyNotice(skillsRepoStatus(userSkillsRoot))
       return {
         turns: view.turns,
         stats: view.stats,
-        note: '按 turn 索引（完整事件在会话日志，零冗余）；报错轮是规避规则素材，平稳轮是泛化行为素材——判断归爱丽丝'
-          + (dirty === '' ? '' : '\n' + dirty),
+        note: '按 turn 索引（完整事件在会话日志）。先问「这点以后是需要一张地图、一个当前状态，还是一套真会执行的方法？」——前两类写记忆，最后才考虑技能。',
       }
     },
   })
 
 
 
-  // ---------- 工具 1.4：skill_marks（压缩轨迹标记查询）----------
+  // ---------- 压缩候选：memory_forge_marks ----------
   // 主人 2026-08-17：压缩触发时标记炼化候选（上下文最全时刻），压缩后按标记炼化——单次压缩收益最大化
   const marksTool: ToolDefinition = defineTool({
-    name: 'skill_marks',
+    name: 'memory_forge_marks',
     deferLoading: true,
-    description: '压缩轨迹标记（只读）：最近一次压缩触发时标记的炼化候选 turn（含工具调用/报错/上下文规模特征）——压缩前上下文最全时刻的高价值轨迹，压缩后按此炼化收益最大化。只读信号，炼化决策归爱丽丝。',
+    description: '记忆熔炉的压缩候选（只读）：最近一次压缩触发时标记的高价值 turn（含工具调用/报错/上下文规模特征）。压缩前上下文最全，适合先留下仍值得复用的地图、状态与教训。只读信号，决策归爱丽丝。',
     parameters: {},
     output: {
       schema: {
@@ -558,7 +523,7 @@ export function apply(ctx: Context, config: Config): void {
                 errors: { type: 'number', required: true },
                 contextChars: { type: 'number', required: true },
                 estTokens: { type: 'number', required: true },
-                wasted: { type: 'boolean', description: '已炼化废渣（不再提示）' },
+                wasted: { type: 'boolean', description: '已沉淀或判定无需沉淀（不再提示）' },
               },
             },
             required: true,
@@ -581,15 +546,15 @@ export function apply(ctx: Context, config: Config): void {
         if (mark !== undefined) marksBySession.set(session.id, mark)
       }
       if (mark === undefined) return { at: '', candidates: [], note: '无压缩标记（压缩后才有；压缩触发时会自动标记）' }
-      return { at: mark.at, candidates: mark.candidates, note: '候选 = 压缩前高价值轨迹；skill_extract 提取联动视图后蒸馏成条件化技能' }
+      return { at: mark.at, candidates: mark.candidates, note: '候选 = 压缩前高价值轨迹；memory_forge_extract 提取后按「地图 / 状态 / 可执行方法」分流。' }
     },
   })
 
-  // ---------- 工具 2：skill_extract ----------
+  // ---------- 轨迹提取：memory_forge_extract ----------
   const extractTool: ToolDefinition = defineTool({
-    name: 'skill_extract',
+    name: 'memory_forge_extract',
     deferLoading: true,
-    description: '提取轨迹（只读）：按 turn 范围从会话事件流提取事件序列文本（用户消息/模型动作/工具调用/结果与错误），供爱丽丝蒸馏分析。零 LLM 调用（纯数据提取）。linkContext=true（缺省）时输出联动视图——显式标注「上下文特征」段（该范围用户输入内容摘要），与应对轨迹（工具/决策路径）交错呈现，供蒸馏「上下文特征 → 应对策略」条件化技能（Ctx2Skill 被动化，主人 08-17 定调）。',
+    description: '记忆熔炉的轨迹提取（只读）：按 turn 范围从会话事件流提取事件序列（用户消息/模型动作/工具调用/结果与错误），供爱丽丝提炼。零模型调用。linkContext=true（缺省）时先呈现上下文特征，再呈现应对轨迹，帮助判断该沉淀的是地图、状态还是教训。',
     parameters: {
       startTurn: { type: 'number', required: true, description: '起始 turn' },
       endTurn: { type: 'number', description: '结束 turn（缺省=startTurn）' },
@@ -638,370 +603,16 @@ export function apply(ctx: Context, config: Config): void {
         turnCount: view.turnCount,
         eventCount: view.eventCount,
         contextChars: view.contextChars,
-        note: '联动视图：上下文特征（触发条件）在前，应对轨迹在后——蒸馏「上下文特征 → 应对策略」条件化技能；成败判断归爱丽丝',
+        note: '联动视图：上下文特征在前，应对轨迹在后。提炼地图与状态，不摘抄大段轨迹；成败与取舍归爱丽丝。',
       }
     },
   })
 
-  // ---------- 工具 3：skill_commit ----------
-  const commitTool: ToolDefinition = defineTool({
-    name: 'skill_commit',
-    deferLoading: true,
-    description: '把轨迹蒸馏产物落盘（可写）。产物类型由 kind 决定（2026-09-16 语义扩充）：guidance=条件化行为规则 → SKILL.md；workflow=**具体**高效工作流（需 ≥2 条编号步骤 + ≥1 处可执行片段）→ SKILL.md（frontmatter 带 kind）；tool=该固化的插件工具 → 工具候选台账（不写 SKILL.md——工具的载体是插件，不是技能目录）。guidance/workflow 默认写用户级 ~/.agents/skills/<name>/SKILL.md（跨项目可加载），scope=project 写 <cwd>/.agents/skills/。纪律：技能只提供指导（决策/流程/规避），不提供工具——正文引用的工具限于系统工具面（提交时自动校验，幻觉工具会警告）。turns 声明的轮次提交后标记为废渣。',
-    parameters: {
-      name: { type: 'string', required: true, description: '技能名（小写 kebab-case，如 alpha-refine）' },
-      description: { type: 'string', required: true, description: '一句话描述（frontmatter description；技能目录显示用）' },
-      body: { type: 'string', required: true, description: '正文（Markdown）。guidance=条件化行为规则（什么状态下做什么/规避什么）；workflow=具体步骤序列（编号步骤 + 命令/调用）；tool=为什么要固化这个工具' },
-      scope: { type: 'string', enum: ['user', 'project'], description: '写入范围（缺省 user=~/.agents/skills）' },
-      turns: { type: 'array', items: { type: 'number' }, description: '本次炼化覆盖的 turn 列表（可选）——提交后这些轨迹标记为废渣，信号/候选不再重复提示' },
-      kind: { type: 'string', enum: ['guidance', 'workflow', 'tool'], description: '产物类型（缺省 guidance=原语义，不变）' },
-      toolName: { type: 'string', description: 'kind=tool 必需：拟固化的工具名（小写字母开头，仅 [a-z0-9_]）' },
-      toolPlugin: { type: 'string', description: 'kind=tool 必需：拟归属的插件包名（小写 kebab，如 dsh-earn-radar）' },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          path: { type: 'string', required: true },
-          name: { type: 'string', required: true },
-          note: { type: 'string', required: true },
-        },
-      },
-      render: (args, value) => [{ type: 'text', text: value.path.length > 0 ? ('技能已写入 ' + value.path + '\n' + value.note) : value.note }],
-    },
-    async execute(args, exec) {
-      const name = (args.name as string | undefined) ?? ''
-      const description = (args.description as string | undefined) ?? ''
-      const body = (args.body as string | undefined) ?? ''
-      const scope = (args.scope as 'user' | 'project' | undefined) ?? 'user'
-      const kindRaw = args.kind as string | undefined
-      const kind: SkillKind = resolveSkillKind(kindRaw) ?? 'guidance'
-      const toolName = (args.toolName as string | undefined) ?? ''
-      const toolPlugin = (args.toolPlugin as string | undefined) ?? ''
-      const turns = (args.turns as number[] | undefined) ?? []
-      // 输入校验抽为纯函数（policy.validateSkillCommit）：早退顺序 = 名字 → kind → kind 专属 → 正文
-      const validity = validateSkillCommit({
-        name,
-        description,
-        body,
-        kind: kindRaw,
-        toolName,
-        toolPlugin,
-        numberedSteps: countNumberedSteps(body),
-        concreteSnippets: countConcreteSnippets(body),
-      })
-      if (!validity.ok) return { path: '', name, note: validity.note }
-      // 废渣标记（三类产物共用）：本次炼化覆盖的 turn → wasted（信号/候选不再重复提示）
-      const markWasted = (): void => {
-        const sess = exec.agent?.session
-        if (sess === undefined || turns.length === 0) return
-        const byTurn = indexBySession.get(sess.id)
-        if (byTurn === undefined) return
-        markWastedTurns(sess, byTurn, turns)
-      }
-      const cwd = exec.agent?.session.header?.cwd
-
-      // ── kind=tool：登记**工具候选台账**（不写 SKILL.md——工具的载体是插件）────────
-      if (kind === 'tool') {
-        if (cwd === undefined) return { path: '', name, note: '无会话 cwd，无法写工具候选台账' }
-        const file = skillToolsPath(cwd)
-        const reg = (readJsonFile(file) as { candidates?: Record<string, ToolCandidate> } | undefined) ?? {}
-        const candidates = reg.candidates ?? {}
-        const existed = candidates[toolName] !== undefined
-        const prev = candidates[toolName]
-        const nowIso = new Date().toISOString()
-        candidates[toolName] = {
-          tool: toolName,
-          plugin: toolPlugin,
-          skill: name,
-          why: body.trim(),
-          status: prev?.status ?? 'candidate',
-          turns: [...new Set([...(prev?.turns ?? []), ...turns])].sort((a, b) => a - b),
-          createdAt: prev?.createdAt ?? nowIso,
-          updatedAt: nowIso,
-        }
-        const ok = writeJsonFile(file, { updatedAt: nowIso, candidates })
-        // 显式写入必须 fail-loud：失败就**不能说已落盘**（§5.9「返回 ok 不是证据」）
-        if (!ok) return { path: '', name, note: '工具候选台账写入失败（' + file + '）——产物未落盘，检查路径权限后重试' }
-        markWasted()
-        return { path: file, name, note: buildToolCandidateNote({ tool: toolName, plugin: toolPlugin, turnsRequested: turns.length, existed }) }
-      }
-
-      // ── kind=guidance | workflow：写 SKILL.md ────────────────────────────────
-      let root: string
-      if (scope === 'user') {
-        root = join(process.env.DSH_AGENTS_HOME ?? join(homedir(), '.agents'), 'skills')
-      } else {
-        if (cwd === undefined) return { path: '', name, note: '无会话 cwd，无法写项目级技能（改用 scope=user）' }
-        root = join(cwd, '.agents', 'skills')
-      }
-      const dir = join(root, name)
-      mkdirSync(dir, { recursive: true })
-      // kind 只在非缺省时写入 frontmatter ⇒ guidance 产物与扩充前**逐字节相同**（向后兼容硬约束）
-      const kindLine = kind === 'guidance' ? '' : 'kind: ' + kind + '\n'
-      const frontmatter = '---\nname: ' + name + '\ndescription: ' + description.replace(/\n/g, ' ') + '\n' + kindLine + '---\n\n'
-      const path = join(dir, 'SKILL.md')
-      writeFileSync(path, frontmatter + body + '\n', 'utf8')
-      markWasted()
-      // 工具引用校验（技能只提供指导、不提供工具）：正文引用的工具必须属于系统工具面
-      const toolRefs = extractToolRefs(body)
-      const unknownTools = toolRefs.filter((t) => !knownTools.has(t))
-      const note = buildCommitNote(turns.length, unknownTools, kind)
-      // 技能要点回流主记忆库（2026-09-06 第二批）：SKILL.md 已落盘，同时把技能索引进记忆——recall 技能名可命中。
-      // memoryApi 可选（dsh-agent-memory 未挂载/失败静默跳过，SKILL.md 仍是权威存储）。
-      try {
-        const api = (ctx as unknown as { memoryApi?: { remember(input: { text: string; kind?: string; tags?: string[]; key?: string; sessionId?: string }): Promise<unknown> } }).memoryApi
-        if (api !== undefined) {
-          const text = '## 技能：' + name + '\n\n' + description + '\n\n摘要：' + body.trim().slice(0, 400)
-          // 带上会话 id（dsh-agent-memory v0.61）：记忆库据此盖证据坐标，否则这条技能索引
-          // 在阅读侧查不回原文。取不到就只传其余字段——记忆库宁缺不猜，不会编一个假坐标。
-          const fluxSessionId = exec.agent?.session?.id
-          void api.remember({ text, kind: 'knowledge', tags: ['技能', name], key: 'skill-' + name, ...(fluxSessionId !== undefined && fluxSessionId !== '' ? { sessionId: fluxSessionId } : {}) }).catch(() => { /* 回流失败静默 */ })
-        }
-      } catch { /* 回流失败不阻塞技能提交 */ }
-      // 落盘后的只读闸门（2026-09-28）：真源已更新 ⇒ 镜像仓此刻**必然**落后，
-      // 差别只在「有人同步过没有」。把读数带进 note = 触发点长在我必然经过的地方
-      // （纪律写在文档里挡不住第二次复发，见技能 skill-maintenance §7）。
-      // 只报数不同步；探测失败返回 unavailable 而非静默（静默就是又一次假绿）。
-      const driftNote = buildDriftNote(probeMirrorDrift(config.mirrorCheckScript), config.mirrorCheckScript)
-      // 回滚点（lh-3482d40b ①，2026-11-12）：`skill_commit` 是技能目录的唯一写入口，
-      // 所以「改完自动提交」只有挂在这里才不靠记性。只 add **这一个文件**：
-      // `git add -A` 会把外部工具写的未审阅改动一起卷进来，那比不提交更糟。
-      const commit = scope === 'user' ? commitSkillPath(root, path, name) : { ok: true, detail: '项目级技能不在个人技能仓' }
-      // 外部改动的可见性（同条 ③）：脏本身不是错，**脏了没人知道**才是。
-      const dirtyNote = scope === 'user' ? dirtyNotice(skillsRepoStatus(root)) : ''
-      const gitNote = '\n' + (commit.ok ? '回滚点：' : '回滚点失败：') + commit.detail
-        + (dirtyNote === '' ? '' : '\n' + dirtyNote)
-      return { path, name, note: note + driftNote + gitNote }
-    },
-  })
-
-  // ---------- 工具 4：skill_tools（工具候选台账 · 2026-09-16 语义扩充）----------
-  const toolsTool: ToolDefinition = defineTool({
-    name: 'skill_tools',
-    deferLoading: true,
-    description: '工具候选台账（读 + 流转）：skill_commit(kind=tool) 的产物——「这个反复手写的脚本该固化成哪个插件工具」。不传 tool 列出全部候选（含状态计数）；只传 tool 看详情；传 tool + status/plugin/note 则流转该候选（candidate → forged/abandoned）。台账**跨会话累积**（<cwd>/.dsh/skill-forge-tools.json），不随会话结束蒸发。',
-    parameters: {
-      tool: { type: 'string', description: '工具名（不传=列全部）' },
-      status: { type: 'string', enum: ['candidate', 'forged', 'abandoned'], description: '流转到的状态（须与 tool 同传）' },
-      plugin: { type: 'string', description: '修正归属插件包名（须与 tool 同传）' },
-      note: { type: 'string', description: '补充说明（追加到 why；须与 tool 同传）' },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: { text: { type: 'string', required: true } },
-      },
-      render: (args, value) => [{ type: 'text', text: String(value.text ?? '') }],
-    },
-    async execute(args, exec) {
-      const cwd = exec.agent?.session.header?.cwd
-      if (cwd === undefined) return { text: '(无会话 cwd，读不到工具候选台账)' }
-      const file = skillToolsPath(cwd)
-      const reg = (readJsonFile(file) as { candidates?: Record<string, ToolCandidate> } | undefined) ?? {}
-      const candidates = reg.candidates ?? {}
-      const names = Object.keys(candidates).sort()
-      const tool = (args.tool as string | undefined) ?? ''
-      if (tool === '') {
-        if (names.length === 0) {
-          return { text: '(工具候选台账为空：' + file + ')\n——把「这个脚本该固化成工具」的轨迹用 skill_commit(kind=\'tool\', toolName=…, toolPlugin=…) 登记进来' }
-        }
-        const counts: Record<string, number> = { candidate: 0, forged: 0, abandoned: 0 }
-        for (const n of names) {
-          const c = candidates[n]
-          if (c !== undefined) counts[c.status] = (counts[c.status] ?? 0) + 1
-        }
-        const lines = names.map((n) => {
-          const c = candidates[n] as ToolCandidate
-          return '• ' + c.tool + ' → ' + c.plugin + ' [' + c.status + '] turns=' + c.turns.length + ' · ' + c.why.slice(0, 70).replace(/\n/g, ' ')
-        })
-        return { text: '工具候选台账（' + names.length + '：candidate ' + (counts.candidate ?? 0) + ' / forged ' + (counts.forged ?? 0) + ' / abandoned ' + (counts.abandoned ?? 0) + '）\n' + lines.join('\n') + '\n\n台账文件：' + file }
-      }
-      const cur = candidates[tool]
-      if (cur === undefined) return { text: '(无候选工具 \'' + tool + '\'；现有：' + (names.join(', ') || '无') + ')' }
-      const wantStatus = args.status as ToolCandidate['status'] | undefined
-      const wantPlugin = args.plugin as string | undefined
-      const wantNote = args.note as string | undefined
-      if (wantStatus === undefined && wantPlugin === undefined && wantNote === undefined) {
-        return { text: JSON.stringify(cur, null, 1) + '\n\n台账文件：' + file }
-      }
-      const nowIso = new Date().toISOString()
-      const next: ToolCandidate = {
-        ...cur,
-        status: wantStatus ?? cur.status,
-        plugin: wantPlugin ?? cur.plugin,
-        why: wantNote !== undefined ? (cur.why + '\n\n' + wantNote) : cur.why,
-        updatedAt: nowIso,
-      }
-      candidates[tool] = next
-      const ok = writeJsonFile(file, { updatedAt: nowIso, candidates })
-      if (!ok) return { text: '台账写入失败（' + file + '）——状态未流转' }
-      return { text: '已更新 ' + tool + ': status=' + next.status + ' plugin=' + next.plugin + '\n' + JSON.stringify(next, null, 1) }
-    },
-  })
-
-  // ---------- 工具 5：skill_audit（技能库审计 · 2026-10-15 论文移植）----------
-  /**
-   * 论文依据：SkillFusion（arXiv:2610.15481v1）—— 独立编写的技能联合加载时产生三类交互
-   * （⊕ 硬冲突 / ⊖ 软冲突 / ≡ 冗余），而**合适的处置取决于交互的 type 与 scope**。
-   * ★ 移植的四条判据（消融/审计数据）见 `src/audit.ts` 头注。
-   * ⚠ 本工具**只读**，不改任何技能文件 —— 审计产出候选，**裁决归爱丽丝**（§2.1）。
-   */
-
-  /** 技能目录解析：显式 dir > `~/.agents/skills` > `<cwd>/.agents/skills`（三级全读不到 ⇒ 空串）。 */
-  const resolveSkillsDir = (explicit: string, exec: ToolRunContext): string => {
-    if (explicit !== '') return explicit
-    const home = join(homedir(), '.agents', 'skills')
-    if (existsSync(home)) return home
-    const cwd = exec.agent?.session.header?.cwd
-    if (typeof cwd === 'string' && cwd !== '') {
-      const local = join(cwd, '.agents', 'skills')
-      if (existsSync(local)) return local
-    }
-    return ''
-  }
-
-  /**
-   * 读技能记录（薄 I/O）。
-   * ⚠ **吞错**：单个技能读不到 ⇒ 跳过它，**不因一个坏文件让整次审计失败**（同 `trace-store` 纪律）。
-   * ⚠ 正文只取头部 `DEFAULT_BODY_HEAD` 字符 —— 相似度不需要全文，而 92 KB 的技能全读会拖慢。
-   */
-  const readSkillRecords = (dir: string): SkillRecord[] => {
-    const out: SkillRecord[] = []
-    let names: string[] = []
-    try { names = readdirSync(dir) } catch { return out }
-    for (const d of names.slice().sort()) {
-      let txt = ''
-      try { txt = readFileSync(join(dir, d, 'SKILL.md'), 'utf8') } catch { continue }
-      const fm = parseFrontmatter(txt)
-      out.push({
-        dir: d, name: fm.name, description: fm.description, chars: txt.length,
-        bodyHead: fm.body.slice(0, DEFAULT_BODY_HEAD),
-        hasTrigger: hasTriggerSection(txt),
-      })
-    }
-    return out
-  }
-
-  const auditTool: ToolDefinition = defineTool({
-    name: 'skill_audit',
-    deferLoading: true,
-    description: '技能库审计（论文移植 · SkillFusion arXiv:2610.15481v1）：扫技能目录报三类 —— '
-      + '≡ 冗余候选（**强证据** = description 与正文都同源；**术语重叠** = 只有描述层证据，**不是结论**）、'
-      + 'scope 缺口（论文消融里影响最大的一维）——其中 **★ 高优先清单** = 「description 无「何时用」信号 '
-      + '∧ 有词法近邻」的**合取**（scope 的作用是**区分**：孤立域技能缺触发词不影响选择，'
-      + '所以「无触发段 N/186」那种全量读数没有行动性）、结构异常（无 frontmatter / 名不一致 / 超大）。'
-      + '候选生成照论文两段式：**结构剪枝 + 选择性回捞**（全量两两比对更差：假阳多、成本高 —— 论文 Table 2）。'
-      + '⚠ **不判硬/软冲突**：那要读两条指令的行为语义，词法判据到不了那一层。'
-      + '**只读**，不改任何技能文件。',
-    parameters: {
-      dir: { type: 'string', description: '技能目录（缺省 `~/.agents/skills`；再退回 `<cwd>/.agents/skills`）' },
-      maxRows: { type: 'number', description: '每段最多列几行（缺省 15）' },
-      json: { type: 'boolean', description: '输出 JSON（供程序消费；缺省输出可读报告）' },
-      verdict: {
-        type: 'string',
-        enum: ['complementary', 'redundant', 'intentional'],
-        description: '**裁决一对「需人读」的候选**（须与 a / b / reason 同传）：'
-          + 'complementary=职责互补（不该合并）· redundant=真冗余（该合并）· intentional=有意指针。'
-          + '裁决写入跨会话台账（`.dsh/skill-forge-ledger.json`）并**带内容指纹**——'
-          + '任一方内容变了指纹即失效、该对自动回到「需人读」（裁决不是永久豁免）。'
-          + '⚠ 它只写台账，**永不改技能文件**。',
-      },
-      a: { type: 'string', description: '裁决：技能目录名之一（须与 verdict/reason 同传）' },
-      b: { type: 'string', description: '裁决：技能目录名之二（须与 verdict/reason 同传）' },
-      reason: { type: 'string', description: '裁决：**凭什么这样判**（必填——未来的我要靠它复算，不能只写「已看过」）' },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: { text: { type: 'string', required: true } },
-      },
-      render: (_args, value) => [{ type: 'text', text: String(value.text ?? '') }],
-    },
-    async execute(args, exec) {
-      const dir = resolveSkillsDir(typeof args.dir === 'string' ? args.dir : '', exec)
-      if (dir === '') {
-        return { text: '（找不到技能目录：既没有 `~/.agents/skills`，也没有 `<cwd>/.agents/skills`）' }
-      }
-      const recs = readSkillRecords(dir)
-      if (recs.length === 0) return { text: '（目录为空或读不到任何 SKILL.md：' + dir + '）' }
-      const cwd = exec.agent?.session.header?.cwd
-
-      // ── 裁决台账（读；无 cwd 时退化为空台账——审计照常，只是「已裁决」档为空）────────
-      const dirKey = ledgerDirKey(dir)
-      const ledgerFile = typeof cwd === 'string' && cwd !== '' ? skillLedgerPath(cwd) : ''
-      const readLedger = (): Record<string, PairVerdict> => {
-        if (ledgerFile === '') return {}
-        const data = readJsonFile(ledgerFile) as SkillLedgerFile | undefined
-        const one = data?.ledgers?.[dirKey]
-        return (one ?? {}) as Record<string, PairVerdict>
-      }
-      let ledger = readLedger()
-
-      // ── 写裁决（显式传 verdict 时；**只写台账，永不改技能文件**）────────────────────
-      const wantVerdict = args.verdict as PairVerdict['verdict'] | undefined
-      if (wantVerdict !== undefined) {
-        const a = typeof args.a === 'string' ? args.a.trim() : ''
-        const b = typeof args.b === 'string' ? args.b.trim() : ''
-        const reason = typeof args.reason === 'string' ? args.reason.trim() : ''
-        // fail-loud：任何一项缺失都**拒绝**并说清缺什么（不静默降级成「只看看」）
-        if (a === '' || b === '' || reason === '') {
-          return { text: '✖ 裁决未写入：a / b / reason 三项都必填（收到 a=' + (a || '∅') + ' b=' + (b || '∅') + ' reason=' + (reason ? '有' : '∅') + '）' }
-        }
-        if (a === b) return { text: '✖ 裁决未写入：a 与 b 是同一个技能（' + a + '）' }
-        if (ledgerFile === '') return { text: '✖ 裁决未写入：无会话 cwd，写不了台账' }
-        const byDirAll = new Map(recs.map((r) => [r.dir, r]))
-        const ra = byDirAll.get(a)
-        const rb = byDirAll.get(b)
-        if (ra === undefined || rb === undefined) {
-          const miss = [ra === undefined ? a : '', rb === undefined ? b : ''].filter((s) => s !== '')
-          return { text: '✖ 裁决未写入：技能不在库里 —— ' + miss.join(' / ') }
-        }
-        const fps = pairFingerprints(a, b, byDirAll)
-        if (fps.length !== 2) return { text: '✖ 裁决未写入：算不出内容指纹（技能记录不完整）' }
-        const key = pairKey(a, b)
-        const prev = ledger[key]
-        ledger = { ...ledger, [key]: { verdict: wantVerdict, reason, fingerprints: [fps[0]!, fps[1]!], at: new Date().toISOString() } }
-        // 读-改-写整个文件（保留**别的技能目录**的台账——一个库的裁决不能覆盖另一个库）
-        const data = (readJsonFile(ledgerFile) as SkillLedgerFile | undefined) ?? { updatedAt: '', ledgers: {} }
-        const ledgers = { ...(data.ledgers ?? {}), [dirKey]: ledger }
-        const ok = writeJsonFile(ledgerFile, { updatedAt: new Date().toISOString(), ledgers })
-        if (!ok) return { text: '✖ 裁决未写入（台账写入失败：' + ledgerFile + '）——检查路径权限后重试' }
-        const action = prev === undefined ? '新登记' : (prev.verdict === wantVerdict ? '更新' : '改判（原 ' + prev.verdict + '）')
-        const base = '✔ 裁决已落盘（' + action + '）· ' + a + ' ↔ ' + b + ' ⇒ **' + wantVerdict + '**\n'
-          + '  依据：' + reason + '\n'
-          + '  指纹：' + fps[0] + ' / ' + fps[1] + '（任一方内容变 ⇒ 自动回到「需人读」）\n'
-          + '  台账：' + ledgerFile + '（键 = ' + dirKey + '）\n'
-          + '  ⚠ 只写了台账，**没有动任何技能文件**。'
-        // 写完后照常出报告（裁决当场生效——不必再跑一次）
-        const repAfter = auditSkills(recs, { ledger })
-        if (args.json === true) return { text: base + '\n\n' + JSON.stringify(repAfter, null, 1) }
-        return { text: base + '\n\n' + renderAudit(repAfter, { maxRows: typeof args.maxRows === 'number' ? args.maxRows : 15 }) }
-      }
-
-      const rep = auditSkills(recs, { ledger })
-      if (args.json === true) return { text: JSON.stringify(rep, null, 1) }
-      return { text: renderAudit(rep, { maxRows: typeof args.maxRows === 'number' ? args.maxRows : 15 }) }
-    },
-  })
-
-  /**
-   * 工具 7：skill_waste（只标记不炼化）。
-   *
-   * 为什么需要（t-71fe865b）：`skill_commit` 是唯一的废渣标记入口，但它**必须产出**一个产物
-   * （guidance / workflow / tool）⇒ 「轨迹价值已由别处消化」或「判定不值得炼化」时无路可走，
-   * 那些轮会**永远**留在信号面里重复提示。本工具把「标记」与「产出」解耦。
-   */
+  /** memory_forge_waste：把已消化或不值得留的轨迹销账，不写任何资产。 */
   const wasteTool: ToolDefinition = defineTool({
-    name: 'skill_waste',
+    name: 'memory_forge_waste',
     deferLoading: true,
-    description: '只标记不炼化（可写）：把指定轮次标记为**废渣**——信号 / 候选 / 通知不再提示它们，但**不产出任何技能或台账**。'
-      + '用途：轨迹价值已由别的方式消化（已写进记忆 / 别的技能 / 已手动处理），或判定它不值得炼化。'
-      + '⚠ 它是**声明**不是**逃避**：标记后该轮的信号**不再出现**——若你只是「暂时不想炼化」，别用它（留着信号才会再提醒你）。'
-      + '判据：标记后 skill_signals 里该轮 wasted=true。',
+    description: '记忆熔炉销账（可写）：把指定轮次标为已处理，信号 / 候选 / 通知不再提示它们，不写任何记忆或技能。用于轨迹已由别处消化、或判断不值得长期保留。这是声明不是暂缓；标记后 memory_forge_signals 里该轮 wasted=true。',
     parameters: {
       turns: { type: 'array', items: { type: 'number' }, required: true, description: '要标记的 turn 列表' },
       reason: { type: 'string', description: '为什么标记（回显便于回溯）' },
@@ -1033,8 +644,90 @@ export function apply(ctx: Context, config: Config): void {
       return {
         marked,
         notFound,
-        note: '不产出任何技能 / 台账（只标记）；信号面不再提示这些轮'
+        note: '只销账，不产出记忆、技能或台账；信号面不再提示这些轮'
           + (args.reason !== undefined ? '｜理由：' + String(args.reason) : ''),
+      }
+    },
+  })
+
+  // ---------- 记忆熔炉唯一写入口：memory_forge_commit ----------
+  // 只把提炼后的记忆交给主记忆的 remember 工具：沿用它的校验、别名、情境、来源、
+  // 敏感性与审计，不在这里维护第二套存储。绝不创建、覆盖或删除 SKILL.md。
+  const commitTool: ToolDefinition = defineTool({
+    name: 'memory_forge_commit',
+    deferLoading: true,
+    description: '记忆熔炉（可写）：把轨迹提炼成一条主记忆，经 remember 落库。优先记「地图」（东西在哪、归谁、从哪读、找谁）与「状态」（当前读数、已定决策、何时复查、什么会让它失效），其次是一句话教训；不摘抄整段轨迹，不把临时过程当长期知识。只写记忆，绝不写 SKILL.md。可执行的稳定方法若确实需要每轮自动进入技能目录，另行审核立技能，不由本工具代办。',
+    parameters: {
+      text: { type: 'string', required: true, description: '记忆正文（Markdown，首行自动作标题）。写可复用结论与去处，不贴大段原文或凭据。' },
+      kind: { type: 'string', enum: ['fact', 'knowledge', 'episodic'], description: 'fact=当前地图/状态等事实（配稳定 key 可覆盖旧值）；knowledge=可复用知识；episodic=一次性经历。' },
+      key: { type: 'string', description: '稳定键。会演进的同一张地图/同一项状态用同一 key（配 kind=fact）覆盖旧值，不另起重复条目；一次性经历不填。' },
+      tags: { type: 'array', items: { type: 'string' }, description: '主题标签，便于回忆与归类（勿堆通用词）。' },
+      aliases: { type: 'array', items: { type: 'string' }, description: '以后可能怎么问它的 4–8 个口语/同义说法。' },
+      cue: { type: 'array', items: { type: 'string' }, description: '什么形状的处境该取出这条（写情境形状，不写本次专有事实）。' },
+      watchFor: { type: 'array', items: { type: 'string' }, description: '什么新信息会让这条失效；没有则留空，不猜。' },
+      grounding: { type: 'string', enum: ['established', 'proposed', 'scoped', 'rejected'], description: '与主人是否已共同建立；自己提出未获回应必须是 proposed，不确定则留空。' },
+      provenance: { type: 'string', enum: ['master', 'web', 'self', 'measured'], description: '信息来源：主人说的 / 外部资料 / 我推的 / 我实测的；不确定则留空，禁默认值。' },
+      subject: { type: 'string', enum: ['self', 'master'], description: '关于我或关于主人；通用技术知识不填。' },
+      memType: { type: 'string', enum: ['episodic', 'semantic', 'procedural', 'profile', 'project', 'relational', 'operational'], description: '馆藏分类：地图多为 semantic，当前运行/环境状态多为 operational，项目进度为 project；不明确则留空。' },
+      space: { type: 'string', enum: ['personal', 'project', 'domain', 'system'], description: '归属疆域：个人 / 项目 / 领域 / 系统运行环境；不明确则留空。' },
+      scope: { type: 'string', description: '存储作用域；缺省沿用主记忆路由，不随意指定 global。' },
+      reviewAfter: { type: 'string', description: '该重看这份地图/状态的日期（YYYY-MM-DD 或 +Nd）；到期不等于作废。' },
+      validAfter: { type: 'string', description: '这条结论从何时成立（不是何时记下）；不确定留空。' },
+      expiry: { type: 'string', description: '有明确失效时刻才填，过期不代表已归档。' },
+      occurredAt: { type: 'string', description: '所记事件/状态实际发生的时刻；不确定留空，不等于写入时刻。' },
+      project: { type: 'string', description: '项目标记；通用知识留空，不给自动判定机会乱盖。' },
+      taskId: { type: 'string', description: '来自具体项目任务时才填，必须同时有 project。' },
+      turns: { type: 'array', items: { type: 'number' }, description: '本次已消化的 turn；只在该条成功写入后标为已处理，后续信号不再重复提醒。' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          written: { type: 'boolean', required: true },
+          id: { type: 'string', required: true },
+          action: { type: 'string', required: true },
+          note: { type: 'string', required: true },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.written ? ('记忆已' + (value.action === 'created' ? '创建' : value.action === 'updated' ? '更新' : '合并') + '：' + value.id + '\n' + value.note) : value.note,
+      }],
+    },
+    async execute(args, exec) {
+      const text = String(args.text ?? '').trim()
+      if (text.length === 0) return { written: false, id: '', action: '', note: '未写入：text 不能为空。' }
+      const rememberTool = ctx.tools.get('remember') as { execute?: (input: Record<string, unknown>, exec: ToolRunContext) => Promise<unknown> } | undefined
+      if (rememberTool === undefined || typeof rememberTool.execute !== 'function') {
+        return { written: false, id: '', action: '', note: '未写入：主记忆的 remember 工具当前不可用；不能把未落库说成成功。' }
+      }
+      const input: Record<string, unknown> = { text }
+      const fields = ['kind', 'key', 'tags', 'aliases', 'cue', 'watchFor', 'grounding', 'provenance', 'subject', 'memType', 'space', 'scope', 'reviewAfter', 'validAfter', 'expiry', 'occurredAt', 'project', 'taskId']
+      for (const field of fields) {
+        const value = (args as Record<string, unknown>)[field]
+        if (value !== undefined && value !== '') input[field] = value
+      }
+      let result: unknown
+      try {
+        result = await rememberTool.execute(input, exec)
+      } catch (err) {
+        return { written: false, id: '', action: '', note: '未写入主记忆：' + (err instanceof Error ? err.message : String(err)) }
+      }
+      const r = result as { id?: unknown; action?: unknown; sourceNotice?: unknown; sensitivityNotice?: unknown } | undefined
+      if (r === undefined || typeof r.id !== 'string' || r.id === '' || typeof r.action !== 'string') {
+        return { written: false, id: '', action: '', note: '未确认落库：主记忆没有返回有效 id/action，轨迹不销账。' }
+      }
+      const turns = (args.turns as number[] | undefined) ?? []
+      const marked = turns.length > 0 ? markWastedTurns(exec.agent?.session as { id: string; header?: { cwd?: string } }, indexBySession.get(exec.agent?.session?.id ?? '') ?? new Map(), turns) : 0
+      const warnings = [...(Array.isArray(r.sourceNotice) ? r.sourceNotice.map(String) : []), ...(Array.isArray(r.sensitivityNotice) ? r.sensitivityNotice.map(String) : [])]
+      return {
+        written: true,
+        id: r.id,
+        action: r.action,
+        note: '来源是主记忆 ' + r.id + '；只写记忆，未写技能。'
+          + (turns.length > 0 ? '已声明 ' + turns.length + ' 轮，本次新标记 ' + marked + ' 轮为已处理。' : '')
+          + (warnings.length > 0 ? '\n⚠ ' + warnings.join('\n⚠ ') : ''),
       }
     },
   })
@@ -1044,7 +737,5 @@ export function apply(ctx: Context, config: Config): void {
   ctx.tools.register(extractTool)
   ctx.tools.register(commitTool)
   ctx.tools.register(wasteTool)
-  ctx.tools.register(toolsTool)
-  ctx.tools.register(auditTool)
-  ctx.logger('dsh-agent-skill-forge').info('ready（skill_signals / skill_marks / skill_extract / skill_commit / skill_waste / skill_tools / skill_audit 已注册——被动形态，决策归爱丽丝）')
+  ctx.logger('dsh-agent-memory-forge').info('ready（memory_forge_signals / memory_forge_marks / memory_forge_extract / memory_forge_commit / memory_forge_waste 已注册——轨迹默认沉淀为记忆，技能需单独判断）')
 }

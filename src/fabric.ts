@@ -27,10 +27,10 @@ export interface FabricActivation {
   deactivate?(): void | Promise<void>
 }
 
-export const fabricPluginId = "com.jonah791.agent-skill-forge"
+export const fabricPluginId = "com.jonah791.agent-memory-forge"
 
 export default function activate(ctx: FabricActivationContext): FabricActivation {
-  ctx.log?.info("dsh-agent-skill-forge activated (Fabric skeleton)")
+  ctx.log?.info("dsh-agent-memory-forge activated (Fabric skeleton)")
   // manifest 未声明 contributes.commands。
   // TODO(Fabric SDK)：SDK 发布后按 §7.5 形态实现，例如
   //   ctx.commands?.handle(fabricPluginId + '.show', async () => { ... })

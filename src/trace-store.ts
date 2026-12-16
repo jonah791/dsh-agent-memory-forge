@@ -1,5 +1,5 @@
 /**
- * dsh-agent-skill-forge · 落盘层（IO 薄壳：吞错，绝不反噬主流程）
+ * dsh-agent-memory-forge · 会话旁路落盘层（IO 薄壳：吞错，绝不反噬主流程）
  *
  * 提取原则（2026-09-14 可维护性补课，AGENTS.md §5.22 §3）：
  * - 观测/持久化失败一律**吞错并返回 bool**（`writeJsonFile` → false；`readJsonFile` → undefined），
@@ -17,12 +17,12 @@ import { dirname, join } from 'node:path'
  * 文件名带 sessionId 隔离；load 校验 sessionId 兜底。旧共享文件（无 sessionId 后缀）不再读写。
  */
 export function skillIndexPath(cwd: string, sessionId: string): string {
-  return join(cwd, '.dsh', 'skill-forge-index-' + sessionId + '.json')
+  return join(cwd, '.dsh', 'memory-forge-index-' + sessionId + '.json')
 }
 
 /** 压缩标记文件路径（同样按 sessionId 隔离） */
 export function skillMarksPath(cwd: string, sessionId: string): string {
-  return join(cwd, '.dsh', 'skill-forge-marks-' + sessionId + '.json')
+  return join(cwd, '.dsh', 'memory-forge-marks-' + sessionId + '.json')
 }
 
 /**

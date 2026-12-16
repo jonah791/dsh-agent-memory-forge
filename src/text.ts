@@ -59,14 +59,14 @@ export function extractToolRefs(text: string): string[] {
   return [...refs]
 }
 
-/** 炼化通知文案（信号送达，决策归爱丽丝） */
+/** 记忆熔炉通知文案（信号送达，决策归爱丽丝） */
 export function buildNotifyText(input: { turnCount: number; totalSteps: number; totalTools: number; errorTurns: number }): string {
-  return '[skill-forge] 已采集 ' + input.turnCount + ' 轮 / ' + input.totalSteps + ' 步轨迹 / 累计 ' + input.totalTools + ' 次工具调用（含 ' + input.errorTurns + ' 轮报错）——有高价值轮可炼化（蒸馏技能）。是否炼化、炼化哪些由爱丽丝决定：skill_signals 查看候选，skill_extract 提取，skill_commit 写入。'
+  return '[memory-forge] 已采集 ' + input.turnCount + ' 轮 / ' + input.totalSteps + ' 步轨迹 / 累计 ' + input.totalTools + ' 次工具调用（含 ' + input.errorTurns + ' 轮报错）——有高价值轮可沉淀（地图、状态、可复用经验）。是否沉淀、沉淀哪些由爱丽丝决定：memory_forge_signals 查看候选，memory_forge_extract 提取，memory_forge_commit 写入记忆；只有可执行方法才考虑技能。'
 }
 
-/** 压缩前炼化提醒文案（估算 k tokens 四舍五入） */
+/** 压缩前沉淀提醒文案（估算 k tokens 四舍五入） */
 export function buildCompactHintText(input: { total: number; candidates: number }): string {
-  return '[skill-forge] 上下文压力高（估算 ~' + Math.round(input.total / 1000) + 'k tokens）——压缩前建议先炼化：压缩前上下文最全，单次压缩收益最大化。skill_marks 查候选（当前 ' + input.candidates + ' 个），skill_extract 提取联动视图，skill_commit 写入 SKILL.md；炼化完再压缩。'
+  return '[memory-forge] 上下文压力高（估算 ~' + Math.round(input.total / 1000) + 'k tokens）——压缩前先把还值得留的地图、状态与教训沉淀成记忆：压缩前上下文最全。memory_forge_marks 查候选（当前 ' + input.candidates + ' 个），memory_forge_extract 提取，memory_forge_commit 写入记忆；先沉淀再压缩。'
 }
 
 /**
@@ -117,4 +117,3 @@ export function buildToolCandidateNote(input: { tool: string; plugin: string; tu
     + '已炼化轨迹 ' + input.turnsRequested + ' 轮标记为废渣。'
     + '下一步：plugin_forge 生成插件骨架（或手工建 self-plugins/<plugin>），成形后 skill_tools 置 forged。'
 }
-
